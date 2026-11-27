@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Playfair Display", Georgia, serif;
+  --font-sans: "Montserrat", system-ui, -apple-system, sans-serif;
+
+  --color-navy-midnight: #07152E;
+  --color-navy-royal: #0B2347;
+  --color-gold-metallic: #D4AF37;
+  --color-gold-bright: #FFB000;
+  --color-electric-blue: #00BFFF;
+  --color-soft-white: #F5F7FA;
+  --color-muted-slate: #A7B5CA;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #07152E;
+    color: #F5F7FA;
+    scroll-behavior: smooth;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@keyframes dataFlowDash {
+  to {
+    stroke-dashoffset: -36;
+  }
+}
+
+.animate-data-flow {
+  stroke-dasharray: 6 6;
+  animation: dataFlowDash 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-data-flow {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
