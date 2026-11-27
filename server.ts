@@ -1,15 +1,11 @@
 import 'dotenv/config';
 import path from 'path';
 import express, {type Request, type Response} from 'express';
+import {SERVICE_OPTIONS} from './src/data/portfolioData.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const ALLOWED_SERVICES = new Set([
-  'AI App Database & Auth Fixes',
-  'Agricultural Commodity Workflow Automation',
-  'SaaS MVP Development',
-  'General Technical Consultation',
-]);
+const ALLOWED_SERVICES = new Set<string>(SERVICE_OPTIONS);
 
 const ALLOWED_APPS_SCRIPT_HOSTS = new Set([
   'script.google.com',
@@ -20,10 +16,30 @@ const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX_REQUESTS = 10;
 const rateBuckets = new Map<string, {count: number; resetAt: number}>();
 
-function extractSpreadsheetId(raw: string): string {
+class WebhookDeliveryError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
   const trimmed = raw.trim();
-  const match = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-  return match?.[1] || trimmed;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractSpreadsheetId(raw: string): string {
+  const cleaned = cleanEnvValue(raw);
+  const match = cleaned.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return match?.[1] || cleaned;
 }
 
 function sanitizeFormulaValue(value: string): string {
@@ -32,16 +48,48 @@ function sanitizeFormulaValue(value: string): string {
 }
 
 function validateAppsScriptUrl(rawUrl: string): URL {
-  const parsed = new URL(rawUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new WebhookDeliveryError(
+      'INVALID_WEBHOOK_URL',
+      'GOOGLE_SHEETS_WEBHOOK_URL is not a valid URL.',
+    );
+  }
+
   if (parsed.protocol !== 'https:') {
-    throw new Error('GOOGLE_SHEETS_WEBHOOK_URL must use https://');
+    throw new WebhookDeliveryError(
+      'INVALID_WEBHOOK_URL',
+      'GOOGLE_SHEETS_WEBHOOK_URL must use https://',
+    );
   }
   if (!ALLOWED_APPS_SCRIPT_HOSTS.has(parsed.hostname.toLowerCase())) {
-    throw new Error(
-      'GOOGLE_SHEETS_WEBHOOK_URL must point to an official Google Apps Script host (script.google.com)',
+    throw new WebhookDeliveryError(
+      'INVALID_WEBHOOK_URL',
+      'GOOGLE_SHEETS_WEBHOOK_URL must point to script.google.com',
+    );
+  }
+  if (parsed.pathname.endsWith('/dev')) {
+    throw new WebhookDeliveryError(
+      'APPS_SCRIPT_DEV_URL',
+      'GOOGLE_SHEETS_WEBHOOK_URL uses /dev instead of the deployed /exec Web App URL.',
     );
   }
   return parsed;
+}
+
+function classifyAppsScriptError(message: string): string {
+  const lower = message.toLowerCase();
+  if (lower.includes('unauthorized')) return 'WEBHOOK_SECRET_MISMATCH';
+  if (lower.includes('worksheet tab')) return 'SHEET_TAB_NOT_FOUND';
+  if (lower.includes('matching column headers') || lower.includes('header row')) {
+    return 'NO_MATCHING_HEADERS';
+  }
+  if (lower.includes('openbyid') || lower.includes('permission') || lower.includes('not found')) {
+    return 'SPREADSHEET_ACCESS_ERROR';
+  }
+  return 'APPS_SCRIPT_ERROR';
 }
 
 async function forwardToAppsScript(
@@ -72,8 +120,25 @@ async function forwardToAppsScript(
     signal: AbortSignal.timeout(15000),
   });
 
+  if (response.url) {
+    try {
+      const finalHost = new URL(response.url).hostname.toLowerCase();
+      if (finalHost === 'accounts.google.com') {
+        throw new WebhookDeliveryError(
+          'APPS_SCRIPT_AUTH_REQUIRED',
+          'Apps Script redirected to Google Sign-In. Set "Who has access" to "Anyone" in Deploy > Manage deployments.',
+        );
+      }
+    } catch (e) {
+      if (e instanceof WebhookDeliveryError) throw e;
+    }
+  }
+
   if (!response.ok) {
-    throw new Error(`Apps Script returned HTTP ${response.status}`);
+    throw new WebhookDeliveryError(
+      'APPS_SCRIPT_HTTP_ERROR',
+      `Apps Script returned HTTP ${response.status}`,
+    );
   }
 
   const text = await response.text();
@@ -81,13 +146,15 @@ async function forwardToAppsScript(
   try {
     parsed = JSON.parse(text) as {ok?: boolean; error?: string};
   } catch {
-    throw new Error(
-      'Apps Script did not return valid JSON. Verify deployment access is set to "Anyone".',
+    throw new WebhookDeliveryError(
+      'APPS_SCRIPT_NOT_JSON',
+      'Apps Script returned non-JSON output. Verify deployment access is "Anyone" and using the /exec URL.',
     );
   }
 
   if (parsed?.ok !== true) {
-    throw new Error(parsed?.error || 'Apps Script rejected the inquiry submission.');
+    const errMsg = parsed?.error || 'Apps Script rejected the inquiry submission.';
+    throw new WebhookDeliveryError(classifyAppsScriptError(errMsg), errMsg);
   }
 }
 
@@ -160,11 +227,11 @@ async function startServer() {
       return;
     }
 
-    const webhookUrl = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim() || '';
-    const webhookSecret = process.env.GOOGLE_SHEETS_WEBHOOK_SECRET?.trim() || '';
-    const rawSheetId = process.env.GOOGLE_SHEET_ID?.trim() || '';
+    const webhookUrl = cleanEnvValue(process.env.GOOGLE_SHEETS_WEBHOOK_URL);
+    const webhookSecret = cleanEnvValue(process.env.GOOGLE_SHEETS_WEBHOOK_SECRET);
+    const rawSheetId = cleanEnvValue(process.env.GOOGLE_SHEET_ID);
     const spreadsheetId = rawSheetId ? extractSpreadsheetId(rawSheetId) : '';
-    const sheetTab = process.env.GOOGLE_SHEET_TAB?.trim() || '';
+    const sheetTab = cleanEnvValue(process.env.GOOGLE_SHEET_TAB);
 
     if (!webhookUrl || !webhookSecret || !spreadsheetId || !sheetTab) {
       res.status(503).json({
@@ -192,12 +259,15 @@ async function startServer() {
 
       res.status(200).json({ok: true});
     } catch (err) {
+      const code =
+        err instanceof WebhookDeliveryError ? err.code : 'WEBHOOK_DELIVERY_FAILED';
       console.error(
-        'Failed to deliver inquiry to Google Apps Script:',
+        `Failed to deliver inquiry to Google Apps Script [${code}]:`,
         err instanceof Error ? err.message : 'Unknown error',
       );
       res.status(502).json({
         ok: false,
+        code,
         error:
           'Unable to save your inquiry right now. Please try again shortly.',
       });
